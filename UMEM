@@ -1,0 +1,253 @@
+import numpy as np
+import matplotlib.pyplot as plt
+import pandas as pd
+
+# -----------------------
+# Random-walk environment generator
+# (only generates weights for the first two tasks)
+# -----------------------
+def generate_env_random_walk(num_generations=100, num_types=2,
+                             init_w=None, step_std=0.05, min_val=0.01):
+    """
+    Generate environment weights w_k(t) that follow a random walk over time,
+    for k = 1..num_types.
+
+    Constraints:
+    - w_k >= 0
+    - For each generation, sum_k w_k = 1
+
+    This function is mainly used for task 1 and task 2.
+    """
+    if init_w is None:
+        w = np.ones(num_types) / num_types
+    else:
+        w = np.array(init_w, dtype=float)
+        w = np.clip(w, min_val, None)
+        w /= w.sum()
+
+    history = np.zeros((num_generations, num_types))
+
+    for g in range(num_generations):
+        history[g] = w
+        # Random walk: add Gaussian noise at each generation
+        w = w + np.random.normal(0.0, step_std, size=num_types)
+        w = np.clip(w, min_val, None)
+        w /= w.sum()
+
+    return history
+
+
+# -----------------------
+# Simulation function: with / without cognition
+# -----------------------
+def run_simulation(env_history,
+                   with_cognition=False,
+                   num_generations=100,
+                   num_types=3,
+                   population=200,
+                   tasks_per_agent=50,
+                   E_total=100.0,              # Consistent with the paper: total energy = 100
+                   mutation_std=0.1,
+                   fitness_noise_std=0.1,
+                   success_noise_std=0.5,
+                   difficulty_low=0.5,
+                   difficulty_high=1.5,
+                   num_parents=40,
+                   cog_noise_std=0.3,
+                   cog_strength=1.0,
+                   task_type_probs=None,
+                   seed=0):
+    """
+    env_history: array of shape (num_generations, num_types),
+                 representing the true environment weights w_k(t).
+                 Here num_types = 3, with w_env[:, 2] = 0 indicating
+                 that task 3 is completely irrelevant.
+    with_cognition: True / False, whether a cognitive system is used.
+
+    Returns:
+        mean_alpha_history: array of shape (num_generations, num_types)
+    """
+    rng = np.random.default_rng(seed)
+
+    if task_type_probs is None:
+        task_type_probs = np.ones(num_types) / num_types
+
+    # Initialize genes: motivational factors alpha_k > 0
+    alphas = rng.gamma(shape=1.0, scale=1.0, size=(population, num_types))
+    min_alpha = 0.01
+
+    mean_alpha_history = np.zeros((num_generations, num_types))
+
+    for gen in range(num_generations):
+        w_env = env_history[gen]  # True environment weights at this generation
+        fitness = np.zeros(population)
+
+        for p in range(population):
+            alpha = alphas[p].copy()
+
+            # Cognitive system: produces a noisy estimate of environment weights hat_w
+            if with_cognition:
+                hat_w = w_env + rng.normal(0.0, cog_noise_std, size=num_types)
+                hat_w = np.clip(hat_w, 0.0, None)
+                if hat_w.sum() == 0:
+                    hat_w = np.ones(num_types) / num_types
+                else:
+                    hat_w /= hat_w.sum()
+
+                # Cognitive modulation of motivational expression:
+                # alpha_eff = alpha * (1 + c * hat_w)
+                alpha_eff = alpha * (1.0 + cog_strength * hat_w)
+            else:
+                alpha_eff = alpha
+
+            # Generate task sequence for this agent (all 3 task types may occur)
+            task_types = rng.choice(num_types,
+                                    size=tasks_per_agent,
+                                    p=task_type_probs)
+
+            # Allocate energy to each task based on alpha_eff
+            prefs = alpha_eff[task_types]
+            total_pref = prefs.sum()
+            if total_pref <= 0:
+                energies = np.full(tasks_per_agent, E_total / tasks_per_agent)
+            else:
+                # e_i = (alpha_k(i) / Σ alpha_k(j)) * E_total
+                energies = E_total * prefs / total_pref
+
+            # Task difficulty
+            difficulties = rng.uniform(difficulty_low, difficulty_high,
+                                       size=tasks_per_agent)
+
+            # Success probability:
+            # sigmoid(a * energy - b * difficulty + noise)
+            a = 1.0
+            b = 1.0
+            logits = a * energies - b * difficulties \
+                     + rng.normal(0.0, success_noise_std, size=tasks_per_agent)
+            p_success = 1.0 / (1.0 + np.exp(-logits))
+            successes = rng.binomial(1, p_success)
+
+            # Fitness: true environment weights w_env_k determine
+            # the value of success for each task type
+            # Note: env_history[:, 2] is always 0,
+            # so success on task 3 contributes nothing to fitness
+            fitness[p] = np.sum(w_env[task_types] * successes) \
+                         + rng.normal(0.0, fitness_noise_std)
+
+        # Selection: choose the top num_parents individuals by fitness
+        parent_idx = np.argsort(fitness)[-num_parents:]
+        parents = alphas[parent_idx]
+
+        # Generate the next generation
+        new_alphas = np.zeros_like(alphas)
+        for i in range(population):
+            parent = parents[rng.integers(num_parents)]
+            child = parent + rng.normal(0.0, mutation_std, size=num_types)
+            child = np.clip(child, min_alpha, None)
+            new_alphas[i] = child
+
+        alphas = new_alphas
+        mean_alpha_history[gen] = alphas.mean(axis=0)
+
+    return mean_alpha_history
+
+
+# -----------------------
+# Main program:
+# generate environment + run two experiments + plot + export CSV
+# -----------------------
+if __name__ == "__main__":
+    num_generations = 1000   # Increase to 1000 generations
+    num_types = 3            # Three task types; task 3 does not affect survival
+
+    # 1. Generate random-walk environment for task 1 and task 2 (2D)
+    env_history_2 = generate_env_random_walk(
+        num_generations=num_generations,
+        num_types=2,
+        init_w=[0.7, 0.3],   # Initial preference: task 1 > task 2
+        step_std=0.05
+    )
+
+    # 2. Construct a 3D environment; the third dimension (task 3)
+    # is always zero (completely irrelevant)
+    env_history = np.zeros((num_generations, num_types))
+    env_history[:, 0:2] = env_history_2
+    env_history[:, 2] = 0.0  # Task 3 contributes nothing to survival
+
+    # 3. Run simulations without / with cognition
+    # (using the same environment trajectory)
+    mean_alpha_no_cog = run_simulation(
+        env_history,
+        with_cognition=False,
+        num_generations=num_generations,
+        num_types=num_types,
+        E_total=100.0,
+        seed=42
+    )
+
+    mean_alpha_with_cog = run_simulation(
+        env_history,
+        with_cognition=True,
+        num_generations=num_generations,
+        num_types=num_types,
+        E_total=100.0,
+        seed=43
+    )
+
+    # 4. Scale environment curve so it can be plotted together with alpha
+    env_w1 = env_history[:, 0]
+    max_alpha_no_cog = mean_alpha_no_cog.max()
+    max_alpha_with_cog = mean_alpha_with_cog.max()
+    scale_no_cog = max_alpha_no_cog / env_w1.max()
+    scale_with_cog = max_alpha_with_cog / env_w1.max()
+
+    env_scaled_no_cog = env_w1 * scale_no_cog
+    env_scaled_with_cog = env_w1 * scale_with_cog
+
+    generations = np.arange(num_generations)
+
+    # 5. Plot results
+    plt.figure(figsize=(16, 5))
+
+    # ---- Left panel: No cognition ----
+    ax1 = plt.subplot(1, 2, 1)
+    for k in range(num_types):
+        ax1.plot(generations, mean_alpha_no_cog[:, k],
+                 label=f"NoCog - alpha_{k+1}")
+    ax1.plot(generations, env_scaled_no_cog,
+             "k--", label="Env weight T1 (scaled)")
+    ax1.set_title("Mean alpha_k over generations (No Cognition)")
+    ax1.set_xlabel("Generation")
+    ax1.set_ylabel("Mean alpha_k (and scaled env weight)")
+    ax1.legend(loc="upper left")
+
+    # ---- Right panel: With cognition ----
+    ax2 = plt.subplot(1, 2, 2)
+    for k in range(num_types):
+        ax2.plot(generations, mean_alpha_with_cog[:, k],
+                 label=f"WithCog - alpha_{k+1}")
+    ax2.plot(generations, env_scaled_with_cog,
+             "k--", label="Env weight T1 (scaled)")
+    ax2.set_title("Mean alpha_k over generations (With Cognition)")
+    ax2.set_xlabel("Generation")
+    ax2.set_ylabel("Mean alpha_k (and scaled env weight)")
+    ax2.legend(loc="upper left")
+
+    plt.tight_layout()
+    plt.show()
+
+    # 6. (Optional) Export CSV for further analysis or re-plotting
+    df = pd.DataFrame({
+        "generation": generations,
+        "env_w1": env_history[:, 0],
+        "env_w2": env_history[:, 1],
+        "env_w3": env_history[:, 2],  # Always zero
+        "alpha_no_cog_1": mean_alpha_no_cog[:, 0],
+        "alpha_no_cog_2": mean_alpha_no_cog[:, 1],
+        "alpha_no_cog_3": mean_alpha_no_cog[:, 2],
+        "alpha_with_cog_1": mean_alpha_with_cog[:, 0],
+        "alpha_with_cog_2": mean_alpha_with_cog[:, 1],
+        "alpha_with_cog_3": mean_alpha_with_cog[:, 2],
+    })
+    df.to_csv("umem_simulation_results.csv", index=False)
+    print("Saved CSV: umem_simulation_results.csv")
